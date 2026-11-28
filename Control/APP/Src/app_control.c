@@ -44,8 +44,8 @@
 
 #if TURN_USE_38_BENDS
   #define TURN_TABLE_SIZE 5
-  static const float Turn_ThresholdCm[TURN_TABLE_SIZE] = { 188.0f, 79.0f, 184.0f, 191.0f, 79.0f };
-  static const float Turn_AngleDeg[TURN_TABLE_SIZE]     = {  90.0f,  38.5f, 103.0f,  38.5f,  90.0f };
+  static const float Turn_ThresholdCm[TURN_TABLE_SIZE] = { 188.0f, 80.0f, 167.0f, 186.0f, 53.0f };
+  static const float Turn_AngleDeg[TURN_TABLE_SIZE]     = {  87.0f,  12.0f, 103.0f,  25.0f,  90.0f };
   /* 几何真实角度。旧的眼睛标定值是 { 76.0f, 20.5f, 90.0f, 28.5f, 75.0f }（= 几何角 − 过冲），改成闭环后不再需要补偿，要退回就换回那一行 */
 #else
   #define TURN_TABLE_SIZE 3
@@ -71,15 +71,33 @@
  * 新办法：每 5 毫秒按「还差多少度」和「转多快」重算差速，接近目标自动减速。 */
 #define TURN_USE_ANGLE_PD    1        /* 1=角度 PD 闭环；0=老的固定差速 + 收尾刹车 */
 #define TURN_ANGLE_KP        0.85f    /* 还差 1 度给多少差速。按约 65 毫秒收敛时间反推 */
-#define TURN_ANGLE_KD        0.0f     /* 初值 0：先只调 P，P 稳了再往上加 D */
+#define TURN_ANGLE_KD        0.04f     /* 初值 0：先只调 P，P 稳了再往上加 D */
 #define TURN_ANGLE_DIFF_MAX  11.55f   /* 差速上限，11.55 约 285 度/秒，跟老办法同速 */
 #define TURN_ANGLE_SLEW      3.0f     /* 每 5 毫秒差速最多变这么多（防单拍跳变打满反向） */
 #define TURN_BRAKE_RATE_ALPHA 0.4f    /* 制动判据的低通系数，0.4 = 一拍吃掉 40% 差值 */
 #define TURN_BRAKE_QUIET_TICKS 3      /* 连续几拍都安静才算真停住（3 拍 = 15 毫秒） */
+#define TURN_BRAKE_LEAD_DEG  0.0f    /* 2026-11-28 加：还有这么多度就开始制动，不等真正到目标。
+                                          * 来历：钝角弯实测过冲 4.2 度（峰值 42.7 / 目标 38.5），
+                                          * 过冲 = 到目标时的转速(约 107 度/秒) x 电机机械时间常数(39 毫秒)。
+                                          * 从 34.5 度开始刹，惯性滑完正好落在 38.5。直角弯会因此从 97 降到约 93。 */
 #define TURN_STUCK_RATIO     1.15f    /* 哑火兜底：编码器转到这里 × 目标角/90 就强制结束 */
 
 #define TURN_BIAS_WINDOW_CM  80.0f
-static const float Turn_LineBias[TURN_TABLE_SIZE] = { 0.0f, -26.0f, 0.0f, -26.0f, 0.0f };   /* 见下面的表 */
+/* 2026-11-29 清零：这里原来第 2、4 个弯（两个钝角弯）是 -26.0f。
+ * 那段代码在离弯 80 厘米内把这个数硬加到视觉偏差上（raw_error += bias * k），
+ * 效果是让方向环一直往左打，直到视觉偏差涨到 +26 格才平衡 ——
+ * 26 格 x 0.48 = 12.5 厘米，白道半宽只有 17.5 厘米，
+ * 等于把车推到离外线 5 厘米的地方进弯。现象就是「钝角弯前一直往左跑」。
+ * 当初加它是为了治「钝角弯那段必然的右偏」，那时候角度环还没闭环；
+ * 现在陀螺仪闭环了、转角也准了，这个硬补偿只剩副作用，所以全部归零。
+ * 机制保留（代码没删），以后真要分弯加偏置，改这一行就行。 */
+/* 2026-11-29 04:15 按用户要求：第 2 个弯（钝角 38.5 度）补一个固定往左 3 格的偏差。
+ * 顺序：0=直角 1=钝角 2=锐角 3=钝角 4=直角。
+ * 符号：偏差是正的才往右打，所以"往左" = 负数。
+ * 量级：3 格 x Kp 0.15 = 0.45 个计数 = 5.6 度/秒的往左修，窗口 TURN_BIAS_WINDOW_CM=80 厘米内线性加到满。
+ * 注意：这个偏置加在视觉低通【之后】，不会被那 570 毫秒的滞后吃掉，立刻生效。
+ * 调法：3 格不够就 -5，过头就 -2。 */
+static const float Turn_LineBias[TURN_TABLE_SIZE] = { 0.0f, -5.0f, 0.0f, 0.0f, 0.0f };
 
 static uint8_t  Corner_Active = 0;    // 1=正在按固定差速转弯
 static uint8_t  Corner_Done   = 0;    // 1=这个弯已经转够90度,别再转
@@ -96,6 +114,7 @@ static uint32_t Corner_BrakeTick = 0;  // 制动开始的那一拍
 	static float Corner_LastPeakAngle = 0.0f;   // 锁存:上一个弯的峰值角度(直道漂移不计)
 	static float Corner_LastEndAngle  = 0.0f;   // 锁存:上一个弯收手那一刻的角度
 static uint32_t Corner_DoneTick = 0;   // 转完的时刻, 供"限时交回视觉"用
+static uint8_t  Corner_Handover = 0;    // 1=正处在出弯交接期(方向环照跑, 差速限幅)
 static uint8_t  Corner_Index      = 0;      // 正要去第几个要甩的弯(查表下标)
 static uint8_t  Corner_TurnedForIndex = 0;
 static float    Corner_SegMileage = 0.0f;   // 从上一个弯转完到现在走了多少厘米
@@ -110,6 +129,7 @@ static float target_right = 0.0f;//目标右轮速度
 static float actual_left = 0.0f;//实际左轮速度
 static float actual_right = 0.0f;//实际右轮速度
 static float last_vision_error = 0.0f; // 用于记录上一次的视觉误差，给 100ms 发波形
+static float VisionErrF        = 0.0f; // 视觉偏差低通后的值（2026-11-29 加）
 
 
 /* ===== 弯道状态机分两半（读这个文件之前先看这段）========================= */
@@ -159,6 +179,10 @@ static uint8_t  Corner_Armed  = 0;    // 1=视觉已经报弯,正在等里程
 
 static float    Corner_ArmMileage       = 0.0f;  // 视觉报弯那一刻的段内里程（厘米）
 static float    Corner_TurnStartMileage = 0.0f;  // 真正开始转那一刻的段内里程（厘米）
+static float    Corner_StartError = 0.0f;        // 真正开始转那一刻的视觉偏差（2026-11-29 加，诊断用）
+static float    Corner_ErrAtWin    = 0.0f;        // 离弯 60 厘米那一刻的偏差（诊断用）
+static float    Corner_Wander      = 0.0f;        // 这 60 厘米里车横着挪了多少格（诊断用，正=往左）
+static uint8_t  Corner_WanderMarked= 0;           // 1 = 这个弯的起点已经记过了
 
 /* 台架/调试统计量                                    （详见 Doc/代码说明.md §12） */
 static float    Odo_LeftTotal      = 0.0f;   // 左轮累计计数（永不清零）
@@ -183,7 +207,7 @@ static uint32_t Calib_IdleMs = 0;      // 已经多少毫秒没有新计数
 
 
 /* 陀螺仪已拆到 HardwareLayer/Gyro.c + Gyro.h（2026-11（详见 Doc/代码说明.md §14） */
-#define TELEMETRY_MODE    0
+#define TELEMETRY_MODE    4     /* 0=跑车 1=视觉台架 2=里程台架 3=陀螺仪台架 4=转弯台架(调角度环用) */
 //蓝牙调参范围限制(参数上限/下限)
 #define LIMIT_V_KP_MAX      400.0f //内环速度环Kp上限(误差 2.5 counts 就打满，再大无意义)
 #define LIMIT_V_KI_MAX      80.0f  //内环速度环Ki上限(积分时间 6.3 ms，再大必振)
@@ -211,8 +235,9 @@ static uint32_t Calib_IdleMs = 0;      // 已经多少毫秒没有新计数
  * 做法：离弯还剩 PRE_CORNER_FREEZE_CM 厘米时，把「往弯方向」的差速压到
  *       PRE_CORNER_TURN_MAX；反方向的修正照旧，所以车歪了还能修回来。
  * 全线五个弯都是右转，所以「往弯方向」= turn 为正。 */
-#define PRE_CORNER_FREEZE      1        /* 1=开 0=关（关掉就完全回到原来的行为） */
-#define PRE_CORNER_FREEZE_CM   35.0f    /* 离弯多少厘米开始冻结 */
+#define PRE_CORNER_FREEZE      0        /* 1=开 0=关（关掉就完全回到原来的行为） */
+#define PRE_CORNER_FREEZE_CM   60.0f
+#define TURN_WANDER_BASE_CM   60.0f    /* 诊断：离弯还剩多少厘米时记一次偏差（量弯前那段跑了多少） */    /* 离弯多少厘米开始冻结 */
 #define PRE_CORNER_TURN_MAX    0.4f     /* 冻结期往弯方向最多给多少差速（1.5 原来是上限） */
 #define CM_PER_COUNT       0.01402f // 1 个编码器计数 = 多少厘米
 #define TURN_ARM_SPEED     15.0f    // 等里程期间的直行速度:提前降到转弯基速,别带着最高速进弯
@@ -222,13 +247,14 @@ static uint32_t Calib_IdleMs = 0;      // 已经多少毫秒没有新计数
 #define TURN_STRAIGHT_DIFF_MAX 1.5f
 
 /* 转完90度之后,最多再直行这么久,就得把方向盘交回视觉。（详见 Doc/代码说明.md §8） */
-#define CORNER_HANDOVER_MS 500      // 转完之后最多直行 500 毫秒
+#define CORNER_HANDOVER_MS 60      // 转完之后最多直行 500 毫秒
+#define CORNER_HANDOVER_TURN_MAX 1.5f  /* 交接期方向环差速上限(个计数)。1.5 x 12.4 = 18.6 度/秒 */
 
 /* 弯道冷却（厘米）。（详见 Doc/代码说明.md §9） */
 #define CORNER_COOLDOWN_CM 50.0f//过弯之后再走50cm才允许再次过弯,否则不算
 
 #define FINISH_USE_MILEAGE 1        // 里程兜底停车开关：1=开。/ 0=关（关掉就只剩视觉那条死路）
-#define FINISH_STOP_CM     99.0f    // 最后一个弯转完后的停车里程（厘米）
+#define FINISH_STOP_CM     80.0f    // 最后一个弯转完后的停车里程（厘米）
 
 /* 偏差限幅(像素)。（详见 Doc/代码说明.md §10） */
 #define LIMIT_LINE_ERR_MAX 30.0f
@@ -250,6 +276,7 @@ static uint32_t Calib_IdleMs = 0;      // 已经多少毫秒没有新计数
 
     //直道pd
     #define LINE_ERR_DEADBAND  1.0f
+    #define LINE_ERR_FILTER_ALPHA 0.047f   /* 视觉偏差输入低通系数（2026-11-29 加） */
 
     #define LINE_KI      0.0f
     #define LINE_I_MAX   1.5f
@@ -415,6 +442,8 @@ static void Corner_SetTarget(uint8_t kind)
  */
 static uint8_t Task_CornerDecide(uint8_t state)
 {
+	Corner_Handover = 0;	/* 每 30 毫秒先清零，下面交接期分支再置 1 */
+
 	/* 制动期间：目标速度由 5 毫秒任务直接写，这里一律不插手。
 	   不写 target 比写错安全：两套代码抢同一组目标最容易埋雷 */
 	if (Corner_Active == 1)
@@ -456,8 +485,12 @@ static uint8_t Task_CornerDecide(uint8_t state)
 		}
 		else
 		{
-			Corner_SetTarget(CORNER_T_EXIT);
-			return 1;
+			/* 2026-11-28 改：这里原来写 Corner_SetTarget(CORNER_T_EXIT) 直接 return 1，
+			 * 等于把方向环整个关掉 500 毫秒。车要走 28 厘米盲路，弯里留下的角度误差
+			 * 一分都不修，而横向偏移 = 距离 x sin(角度)，4 度就能被放大成压线。
+			 * 现在只置标志，让下面的方向环照跑，由方向环那段限幅到 ±1.5。 */
+			Corner_Handover = 1;
+			return 0;               /* 不接管，交给方向环（限幅在下面 PD 段） */
 		}
 	}
 
@@ -517,7 +550,7 @@ static uint8_t Corner_TurnAngleReached(void)
 				turned_angle_degrees = -turned_angle_degrees;
 			}
 
-			if (turned_angle_degrees >= Turn_TargetAngle_Deg)
+			if (turned_angle_degrees >= (Turn_TargetAngle_Deg - TURN_BRAKE_LEAD_DEG))
 			{
 				return 1;//转弯结束
 			}
@@ -702,6 +735,9 @@ static void Task_5ms_CornerStep(uint32_t curr_ms)
 
 			/* 调试：把开转这一刻的段内里程锁存下来（见文件上方的说明） */
 			Corner_TurnStartMileage = Corner_SegMileage;//标定使用,锁存转弯时间
+Corner_StartError = last_vision_error;
+Corner_Wander     = last_vision_error - Corner_ErrAtWin;   /* 这 60 厘米挪了多少格 */
+Corner_WanderMarked = 0;
 
 			Turn_TargetAngle_Deg = Turn_AngleDeg[Corner_Index];//查表要转的角度
 			Corner_TurnPeakAngle = 0.0f;   /* 新的一弯，峰值从头记 */
@@ -867,6 +903,8 @@ static void Task_CarStop(void)
     pid_l.err = 0;//清空方向环误差
     Line_Integral = 0.0f;//清空方向环积分项
     pid_l.err_diff_last = 0;//清空方向环上次原始偏差
+    pid_l.diff_f = 0;//清空 D 项低通滤波值
+    VisionErrF = 0.0f;//清空视觉偏差低通
     pid_l.err_diff = 0;//清空本次原始偏差
     Corner_Armed   = 0;//清空弯道准备状态
     Corner_Active  = 0;//清空弯道进行时状态
@@ -974,7 +1012,24 @@ static void Task_SendTelemetry(void)
 {
     debugdata_t data;
 
-#if (TELEMETRY_MODE == 3)//调试模式3:陀螺仪调试
+#if (TELEMETRY_MODE == 4)//调试模式4:转弯台架(调角度环专用)
+    /* ===== 4 转弯台架：一个弯的关键数一屏看完 =====
+     * I0 本弯目标角(度)
+     * I1 实时累计角度(度)
+     * I2 本弯峰值(度)
+     * I3 上一个弯峰值(度)
+     * I4 上一个弯收手角度(度)  <- 决定出弯方向的那个数
+     * I5 陀螺仪读失败次数
+     * I6 当前差速(计数), 正=往右转, 负=制动反向 */
+    data.target_left  = Turn_TargetAngle_Deg;                // I0 目标角
+    data.actual_left  = -Gyro_GetTotalAngle();               // I1 实时角度(取反: 右转原始值是负的, 翻过来和 I0 同向)
+    data.target_right = Corner_TurnPeakAngle;                // I2 本弯峰值
+    data.actual_right = Corner_LastPeakAngle;                // I3 上个弯峰值
+    data.error        = Corner_LastEndAngle;                 // I4 上个弯收手角度
+    data.mileage_arm  = (float)Gyro_GetReadErrorCount();     // I5 陀螺仪丢包
+    data.mileage_turn = Corner_Wander;                      // I6 弯前那 60 厘米车横着挪了多少格(正=往左/外)
+
+#elif (TELEMETRY_MODE == 3)//调试模式3:陀螺仪调试
     /* ===== 3 陀螺仪台架 ===== */
     data.target_left  = (float)Gyro_GetWhoAmIValue();//实际发送当前陀螺仪的编号
     data.actual_left  = (float)Gyro_GetAxisXRaw();//实际发送X轴原始数据(没用,为0)
@@ -1020,6 +1075,9 @@ static void Task_SendTelemetry(void)
     (void)VisionLostTicks;
     (void)last_vision_state;
     (void)Calib_Frozen;
+    (void)last_vision_error;
+    (void)Corner_StartError;        /* 其它遥测模式不发它，压掉告警 */
+    (void)Corner_Wander;
     (void)Corner_ArmMileage;        /* 诊断版暂时不发这两个数，先压掉告警 */
     (void)Corner_TurnStartMileage;
     (void)Corner_LastEndAngle;      /* 这一版 I6 让给峰值角度，收手角度先不发 */
@@ -1080,6 +1138,40 @@ static void Task_30ms_Control(VisionData_t *vis_data)
     vision_error += LINE_ERR_OFFSET;
     last_vision_error = vision_error;   /* 波形也发补偿后的，方便对账 */
 
+    /* ===== 2026-11-29 加：视觉偏差进方向环之前先磨平 =====
+     * 为什么：车头往哪转只由一件事决定 —— 左右轮的速度差，
+     * 而那个速度差 = Kp x 偏差。所以「视觉那个数一会儿正一会儿负」= 车头一会儿左一会儿右。
+     * 弯口偏偏是视觉最跳的地方：每帧能不能同时配上左右两条线是随机的，
+     * 配上 2 行算出一个值、只配上 1 行算出另一个值、一行都没配上就沿用旧值或者归零。
+     * 实测后果：偏差跳 5 格 -> 0.15 x 5 = 0.75 个计数 -> 9 度/秒，一秒能把车头掰歪 9 度。
+     * 这段就是实车看到的「钝角弯前一会儿内一会儿外，就是不直走」。
+     *
+     * 为什么不在输出端掐（那是弯前冻结干的事）：掐了就没法纠偏，会变成外漂。
+     * 在输入端磨平则两头都保住：跳变被吃掉，慢变化照样跟得上。
+     * 0.35 = 每帧只往新值靠 35%，单帧跳动只留下 35%、下一帧 12%、再下一帧 4%。
+     * 时间常数约 3 帧 = 90 毫秒。嫌反应慢就调到 0.5，嫌还跳就降到 0.25。 */
+    VisionErrF = VisionErrF + LINE_ERR_FILTER_ALPHA * (vision_error - VisionErrF);
+    vision_error   = VisionErrF;
+    last_vision_error = vision_error;   /* 遥测和诊断也用磨平后的 */
+
+    /* ===== 2026-11-29 加：量「弯前那一段车到底跑了多少」 =====
+     * 为什么加：外漂 / 内偏 就发生在这最后 60 厘米里，
+     * 而 I6 采的是开转那一刻 —— 那时车已经晃完、回到中间了（实测 2.5~4.5）。
+     * 一直拿「晃完之后」的数去推断「晃的过程」，猜了五轮都没定。
+     * 做法：离弯还剩 TURN_WANDER_BASE_CM 时记一次偏差，开转那一刻再记一次，
+     * 两个一减 = 这段路车横着挪了多少格。
+     *   正数 = 往左挪（往外）  负数 = 往右挪（往内，压内线）
+     * 基线固定 60 厘米，所以这个差值同时正比于「进弯时车身歪了多少」。 */
+    if (Corner_Active == 0)
+    {
+        float d_to_corner = Turn_ThresholdCm[Corner_Index] - Corner_SegMileage;
+        if ((Corner_WanderMarked == 0) && (d_to_corner <= TURN_WANDER_BASE_CM) && (d_to_corner > 0.0f))
+        {
+            Corner_ErrAtWin     = last_vision_error;
+            Corner_WanderMarked = 1;
+        }
+    }
+
     float raw_error = vision_error;//喂给PD的那一份：先限幅
     if (raw_error >  LIMIT_LINE_ERR_MAX) raw_error =  LIMIT_LINE_ERR_MAX;
     if (raw_error < -LIMIT_LINE_ERR_MAX) raw_error = -LIMIT_LINE_ERR_MAX;
@@ -1112,6 +1204,9 @@ static void Task_30ms_Control(VisionData_t *vis_data)
         Corner_Accum   = 0.0f;
         Corner_Tick    = App_Clock();
         Corner_TurnStartMileage = Corner_SegMileage;   /* 调试：强转也记开转里程 */
+        Corner_StartError = last_vision_error;
+        Corner_Wander     = last_vision_error - Corner_ErrAtWin;   /* 这 60 厘米挪了多少格 */
+        Corner_WanderMarked = 0;
         Turn_TargetAngle_Deg = Turn_AngleDeg[Corner_Index];
 			Corner_TurnPeakAngle = 0.0f;   /* 新的一弯，峰值从头记 */
 			PID_TurnLoop_Reset(&pid_turn);   /* 新的一弯，差速和斜率状态都从 0 起步 */
@@ -1184,6 +1279,14 @@ static void Task_30ms_Control(VisionData_t *vis_data)
 	}
 #endif
 
+    /* 出弯交接期：方向环照跑，差速限到 ±1.5（2026-11-28 加） */
+    if (Corner_Handover)
+    {
+        if (turn >  CORNER_HANDOVER_TURN_MAX) turn =  CORNER_HANDOVER_TURN_MAX;
+        if (turn < -CORNER_HANDOVER_TURN_MAX) turn = -CORNER_HANDOVER_TURN_MAX;
+        base_speed = Speed_CornerExit;
+    }
+
     target_left = base_speed + turn;
     target_right = base_speed - turn;
 }
@@ -1250,5 +1353,22 @@ static void Task_Indicate(void)
 /* 启停状态的唯一写入口。 */
 static void CarRun_Set(uint8_t run)
 {
+    /* 2026-11-29 加：每次「从停车到启动」这一刻，把台架那三个角度清零。
+     * 为什么在这里清、不在停车时清：
+     *   停车时你要读的正是刚跑完那一趟的数字，清掉就没得看了；
+     *   重新启动的一瞬间，上一趟的数字已经没用了，留着只会让你分不清
+     *   「这是我刚跑的」还是「上一趟挂在屏幕上的」。
+     * I2 本弯峰值本来每次开转都会清，这里清一次只是让启动瞬间也显示 0。 */
+    if ((run != 0) && (CarRun_State == 0))
+    {
+        Corner_TurnPeakAngle = 0.0f;   /* I2 本弯峰值   */
+        Corner_LastPeakAngle = 0.0f;   /* I3 上个弯峰值 */
+        Corner_LastEndAngle  = 0.0f;   /* I4 收手角度   */
+        Corner_StartError    = 0.0f;   /* I6 开转偏差   */
+        Corner_ErrAtWin      = 0.0f;   /* I6 起点偏差   */
+        Corner_Wander        = 0.0f;
+        VisionErrF           = 0.0f;   /* 低通状态也清 */
+        Corner_WanderMarked  = 0;
+    }
     CarRun_State = (run != 0) ? 1 : 0;
 }

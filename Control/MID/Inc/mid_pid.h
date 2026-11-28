@@ -30,6 +30,7 @@ typedef struct
 	float err;				//本次偏差（P项用，已过死区）
 	float err_diff;			//本次原始偏差（D项用，没过死区）
 	float err_diff_last;	//上次原始偏差（D项用）
+	float diff_f;			//D项低通后的滤波值（2026-11-29 加，洗噪声用）
 	float output;			//本次输出
 	float output_max;		//输出上限
 	float output_min;		//输出下限

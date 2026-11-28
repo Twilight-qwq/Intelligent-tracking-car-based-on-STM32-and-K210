@@ -77,6 +77,7 @@ void PID_LineLoop_Init(pid_line_t *pid_l , float Kp , float Kd , float output_ma
 	pid_l->err = 0;
 	pid_l->err_diff = 0;
 	pid_l->err_diff_last = 0;
+	pid_l->diff_f = 0;
 	pid_l->output = 0;
 	pid_l->output_max = output_max;
 	pid_l->output_min = output_min;
@@ -85,6 +86,12 @@ void PID_LineLoop_Init(pid_line_t *pid_l , float Kp , float Kd , float output_ma
 
 /* 微分限幅（像素/帧）。 */
 #define LIMIT_LINE_DIFF_MAX   4.0f
+
+/* D项低通系数（2026-11-29 加）。0.4 = 每帧只往新值掺 40%，
+ * 一帧的突跳只留下 40%，下一帧 24%，再下一帧 14% —— 抖一下就被摊平，
+ * 而「车头一直歪着」造成的持续变化会被完整保留（低通的静态增益是 1）。
+ * 时间常数约 1/0.4 x 30 毫秒 = 75 毫秒。嫌反应慢就调到 0.6（约 50 毫秒）。 */
+#define LINE_DIFF_ALPHA   0.4f
 
 /* 功能：循迹环PD计算
  * 参数1：循迹环结构体指针
@@ -111,6 +118,13 @@ float PID_L_Calc(pid_line_t *pid_l , float err , float err_diff)
 	float diff = pid_l->err_diff - pid_l->err_diff_last;
 	if(diff >  LIMIT_LINE_DIFF_MAX) diff =  LIMIT_LINE_DIFF_MAX;
 	if(diff < -LIMIT_LINE_DIFF_MAX) diff = -LIMIT_LINE_DIFF_MAX;
+
+	//2.5 D项低通（2026-11-29 加）：这一步让 D 项从「防抖的刹车」变成「测车身朝向的方向盘」
+	// 为什么：偏差变化率本来就正比于车身朝向（车头歪 φ，偏差每帧涨 v x φ），
+	// 但视觉每帧重新认线，中心列自己就跳 1~3 格，抖动比真信号大好几倍。
+	// 低通只压「一帧就跳回去」的噪声，不压「一直往一个方向涨」的真信号。
+	pid_l->diff_f = pid_l->diff_f + LINE_DIFF_ALPHA * (diff - pid_l->diff_f);
+	diff = pid_l->diff_f;
 
 	//3.PD控制输出：P项跟随偏差，D项抑制偏差变化速度
 	pid_l->output = (pid_l->Kp)*(pid_l->err) + (pid_l->Kd)*diff;
