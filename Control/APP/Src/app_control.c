@@ -42,16 +42,24 @@
 
 #define Speed_CornerExit    20.0f   /* 出弯后交接期间的速度，交接完才回 Speed_Straight */
 
+/* 【每个弯要不要「强制转弯」】2026-12-01 加。
+ * 1 = 照老办法：里程一到就锁死差速，按陀螺仪角度转过去。
+ * 0 = 不转，当作一段直道走过去，方向完全交给视觉（就是「让它飘过去」）。
+ * 顺序：0=直角 1=钝角(38.5) 2=锐角 3=钝角(38.5) 4=直角。
+ * 现在 1、3 号（两个钝角弯）设成 0，其余不变。
+ * 纯试验：想立刻退回老行为，把这两个 0 改回 1 就行，别的代码一行都不用动。 */
 #if TURN_USE_38_BENDS
   #define TURN_TABLE_SIZE 5
-  static const float Turn_ThresholdCm[TURN_TABLE_SIZE] = { 188.0f, 80.0f, 167.0f, 186.0f, 53.0f };
-  static const float Turn_AngleDeg[TURN_TABLE_SIZE]     = {  87.0f,  12.0f, 103.0f,  25.0f,  90.0f };
+  static const float Turn_ThresholdCm[TURN_TABLE_SIZE] = { 188.0f, 70.0f, 190.0f, 187.0f, 70.0f };
+  static const float Turn_AngleDeg[TURN_TABLE_SIZE]     = {  93.6f,  12.0f, 101.0f,  25.0f,  94.0f };
+  static const uint8_t Turn_ForceEnable[TURN_TABLE_SIZE] = { 1, 0, 1, 0, 1 };
   /* 几何真实角度。旧的眼睛标定值是 { 76.0f, 20.5f, 90.0f, 28.5f, 75.0f }（= 几何角 − 过冲），改成闭环后不再需要补偿，要退回就换回那一行 */
 #else
   #define TURN_TABLE_SIZE 3
   /* 阈值单位：厘米，从「起点 / 上一个弯转完」算起。（详见 Doc/代码说明.md §6） */
   static const float Turn_ThresholdCm[TURN_TABLE_SIZE] = { 180.0f, 299.0f, 330.0f };
   static const float Turn_AngleDeg[TURN_TABLE_SIZE]     = {  90.0f, 103.0f,  90.0f };
+  static const uint8_t Turn_ForceEnable[TURN_TABLE_SIZE] = { 1, 1, 1 };
 #endif
 
 /* ==================== 可调参数（2）速度 / 转弯动作 / 路段偏置 ==================== */
@@ -97,7 +105,7 @@
  * 量级：3 格 x Kp 0.15 = 0.45 个计数 = 5.6 度/秒的往左修，窗口 TURN_BIAS_WINDOW_CM=80 厘米内线性加到满。
  * 注意：这个偏置加在视觉低通【之后】，不会被那 570 毫秒的滞后吃掉，立刻生效。
  * 调法：3 格不够就 -5，过头就 -2。 */
-static const float Turn_LineBias[TURN_TABLE_SIZE] = { 0.0f, -5.0f, 0.0f, 0.0f, 0.0f };
+static const float Turn_LineBias[TURN_TABLE_SIZE] = { 3.0f, 1.0f, 0.0f, -0.3f, -1.0f };
 
 static uint8_t  Corner_Active = 0;    // 1=正在按固定差速转弯
 static uint8_t  Corner_Done   = 0;    // 1=这个弯已经转够90度,别再转
@@ -246,12 +254,26 @@ static uint32_t Calib_IdleMs = 0;      // 已经多少毫秒没有新计数
 
 #define TURN_STRAIGHT_DIFF_MAX 1.5f
 
+/* ---- 「飘过去」那两个钝角弯专用的差速上限（2026-12-01 加）----
+ * 现在 = 1.5，和平时直道一模一样，等于这个开关没开：
+ * 这一版只关了强制转弯，别的参数一个都没动，是最干净的对照实验。
+ * 为什么先留 1.5：用户实测「一直就是 1.5，照样压线」，所以先不加力，
+ * 跑一趟看清楚到底是「转得不够」（车往外飘）还是「抖得太厉害」（车来回甩），
+ * 再决定往哪个方向调，不要凭猜。
+ * 算过的账留个底，将来要加就按这个来（转速 = 上限 x 2 x 12.4 度/秒）：
+ *   1.5 → 37 度/秒，转满 38.5 度要 1.03 秒，半径 86 厘米，歪出 18.8 厘米（半条道 17.5 厘米）
+ *   2.5 → 62 度/秒，0.62 秒，半径 52 厘米，歪出 11.3 厘米
+ *   4.0 → 99 度/秒，但偏差要 26.7 格才顶满，实测最大才 15 格 = 等于没上限
+ * 只在这两个弯前面 TURN_PASS_WINDOW_CM 厘米内生效，别处不受影响。 */
+#define TURN_PASS_DIFF_MAX    1.5f
+#define TURN_PASS_WINDOW_CM   100.0f
+
 /* 转完90度之后,最多再直行这么久,就得把方向盘交回视觉。（详见 Doc/代码说明.md §8） */
 #define CORNER_HANDOVER_MS 60      // 转完之后最多直行 500 毫秒
 #define CORNER_HANDOVER_TURN_MAX 1.5f  /* 交接期方向环差速上限(个计数)。1.5 x 12.4 = 18.6 度/秒 */
 
 /* 弯道冷却（厘米）。（详见 Doc/代码说明.md §9） */
-#define CORNER_COOLDOWN_CM 50.0f//过弯之后再走50cm才允许再次过弯,否则不算
+#define CORNER_COOLDOWN_CM 45.0f//过弯之后再走50cm才允许再次过弯,否则不算
 
 #define FINISH_USE_MILEAGE 1        // 里程兜底停车开关：1=开。/ 0=关（关掉就只剩视觉那条死路）
 #define FINISH_STOP_CM     80.0f    // 最后一个弯转完后的停车里程（厘米）
@@ -473,6 +495,13 @@ static uint8_t Task_CornerDecide(uint8_t state)
 	}
 
 	Corner_Clear = 0;                   /* 视觉说这里就是弯 */
+
+	/* 【2026-12-01 试验】这个弯设成「不强制转」时，视觉报弯也不认：
+	 * 否则会被压到 TURN_ARM_SPEED 15 档、差速还锁在 ±1.2，飘过去更没戏。 */
+	if (Turn_ForceEnable[Corner_Index] == 0)
+	{
+		return 0;                       /* 不接管，完全交给方向环 */
+	}
 
 	if (Corner_Done)                    /* 这个弯已经转够了 */
 	{
@@ -1195,6 +1224,30 @@ static void Task_30ms_Control(VisionData_t *vis_data)
         && (Corner_SegMileage >= CORNER_COOLDOWN_CM)
         && (Corner_SegMileage > (Turn_ThresholdCm[Corner_Index] + TURN_FORCE_CM)))
     {
+        /* 【2026-12-01 试验】这个弯设成「不强制转」：不锁差速、不清陀螺仪，
+         * 只把编号推到下一段，方向继续交给视觉，让车自己飘过去。
+         * 编号必须在这里加 —— 原来 Corner_Index++ 只写在「转完」那一支里，
+         * 不在这里补的话第 2 个弯永远转不完，后面 3、4、5 号弯就再也不会触发了。 */
+        if (Turn_ForceEnable[Corner_Index] == 0)
+        {
+            Corner_SegMileage   = 0.0f;   /* 下一段从这里重新量里程 */
+            Corner_Armed        = 0;      /* 视觉「报弯再等 16 厘米」那套一起取消 */
+            Corner_ArmDist      = 0.0f;
+            Corner_WanderMarked = 0;      /* 诊断用的横移标记跟着复位 */
+            Corner_ErrAtWin     = last_vision_error;
+            pid_l.isFirstRun    = 1;      /* D 项重新对齐，别把上个弯的变化率带进来 */
+            if (Corner_Index + 1 >= TURN_TABLE_SIZE)
+            {
+                Finish_Armed = 1;         /* 连最后一个弯都跳过：直接进终点逻辑 */
+            }
+            else
+            {
+                Corner_Index++;
+            }
+            Corner_TurnedForIndex = 0;    /* 新的一段，允许下一次触发 */
+        }
+        else
+        {
         Corner_Armed   = 0;                            /* 已经在等 16 厘米的话，取消它 */
         Corner_ArmDist = 0.0f;                         /* 免得残留到下一个弯 */
         Corner_Active  = 1;
@@ -1212,6 +1265,7 @@ static void Task_30ms_Control(VisionData_t *vis_data)
 			PID_TurnLoop_Reset(&pid_turn);   /* 新的一弯，差速和斜率状态都从 0 起步 */
         Gyro_ResetTotalAngle();
         Corner_SetTarget(CORNER_T_TURN);   /* 强转第一拍就按转弯差速走 */
+        }
     }
 #endif
 
@@ -1262,8 +1316,18 @@ static void Task_30ms_Control(VisionData_t *vis_data)
         if (turn < -TURN_ARM_TURN_MAX) turn = -TURN_ARM_TURN_MAX;
     }
 
-    if (turn >  TURN_STRAIGHT_DIFF_MAX) turn =  TURN_STRAIGHT_DIFF_MAX;
-    if (turn < -TURN_STRAIGHT_DIFF_MAX) turn = -TURN_STRAIGHT_DIFF_MAX;
+    /* 【2026-12-01 试验】「飘过去」的两个钝角弯，弯前这一段把差速上限放宽到 4.0，
+     * 让视觉真能把这 38.5 度自己转出来。别的路段还是 1.5。 */
+    {
+        float straight_max = TURN_STRAIGHT_DIFF_MAX;
+        if ((Turn_ForceEnable[Corner_Index] == 0) && (Corner_Active == 0)
+            && ((Turn_ThresholdCm[Corner_Index] - Corner_SegMileage) < TURN_PASS_WINDOW_CM))
+        {
+            straight_max = TURN_PASS_DIFF_MAX;
+        }
+        if (turn >  straight_max) turn =  straight_max;
+        if (turn < -straight_max) turn = -straight_max;
+    }
 
 #if PRE_CORNER_FREEZE
 	{

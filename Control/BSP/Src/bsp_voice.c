@@ -25,7 +25,7 @@
 
 /* 串口波特率。必须和语音模块设置的一致，不一致收到的就是乱码（表现为毫无反应）。
  * 9600 是沿用原来的值；模块说明书写 115200 的话，只改这一行。 */
-#define VOICE_UART_BAUD   9600
+#define VOICE_UART_BAUD   115200
 
 
 void Voice_Init(void)
