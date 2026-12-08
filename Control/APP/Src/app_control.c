@@ -105,7 +105,7 @@
  * 量级：3 格 x Kp 0.15 = 0.45 个计数 = 5.6 度/秒的往左修，窗口 TURN_BIAS_WINDOW_CM=80 厘米内线性加到满。
  * 注意：这个偏置加在视觉低通【之后】，不会被那 570 毫秒的滞后吃掉，立刻生效。
  * 调法：3 格不够就 -5，过头就 -2。 */
-static const float Turn_LineBias[TURN_TABLE_SIZE] = { 3.0f, 1.0f, 0.0f, -0.3f, -1.0f };
+static const float Turn_LineBias[TURN_TABLE_SIZE] = { 3.0f, 0.8f, 0.0f, -0.3f, -1.0f };
 
 static uint8_t  Corner_Active = 0;    // 1=正在按固定差速转弯
 static uint8_t  Corner_Done   = 0;    // 1=这个弯已经转够90度,别再转
@@ -316,6 +316,7 @@ void App_Init(void)
 	BlueTooth_Init();
 	Debug_Init();
 	Indicator_Init();
+	Lamp_Init();//PA4 车头灯, 上电默认灭; 只由语音开关, 跟启停无关
 	Gyro_Init();
 	k210rcv_Init();
 	SysTimer_Init();
@@ -915,6 +916,19 @@ static void Task_StartStopCmd(void)
     else if (voice_cmd == VOICE_CMD_STOP)//停止指令
     {
         CarRun_Set(0);
+    }
+    /* ===== 2026-12-08 加：车头灯（PA4）=====
+     * 只认「开灯 / 关灯」两条，跟车的启停完全无关：
+     * 停车、按键停车、蓝牙停车都不会碰这盏灯，只有这两条语音能改它。
+     * 为什么不用兜底 else 翻转：收到没定义的指令码要什么都不做，
+     * 否则平台哪天多发一句就把灯弄反了。 */
+    else if (voice_cmd == VOICE_CMD_LAMP_ON)//开灯指令
+    {
+        Lamp_TurnOn();
+    }
+    else if (voice_cmd == VOICE_CMD_LAMP_OFF)//关灯指令
+    {
+        Lamp_TurnOff();
     }
 }
 

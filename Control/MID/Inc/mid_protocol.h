@@ -80,6 +80,10 @@ uint8_t Protocol_BtParse(uint8_t rx_byte, BtCommand_t *out_cmd);
  * ========================================================================= */
 #define VOICE_CMD_START      0x01   // 启动
 #define VOICE_CMD_STOP       0x02   // 停车
+#define VOICE_CMD_LAMP_ON    0x03   // 开灯（2026-12-08 加，控制 PA4 车头灯）
+/* 0x04 是智能公元平台上那条「加速」，现在【故意留空不接】。
+ * 留着这个说明，免得以后看见跳号以为是漏了。 */
+#define VOICE_CMD_LAMP_OFF   0x05   // 关灯（2026-12-08 加）
 #define VOICE_CMD_EXT_MIN    0x80   // >= 这个值的指令，后面跟着「长度 + 参数」
 #define VOICE_PAYLOAD_MAX    8      // 长帧最多几个参数（不够就把这个数改大）
 
